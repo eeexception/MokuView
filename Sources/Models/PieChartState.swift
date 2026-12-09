@@ -5,6 +5,7 @@ import Observation
 @MainActor
 final class PieChartState {
     var selectedAngle: Int64?
-    var listSelection = Set<FileSystemNode.ID>()
+    /// Ids (names) of the rows selected in the table.
+    var listSelection = Set<ListedItem.ID>()
     var includeFreeSpace = false
 }

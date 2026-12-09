@@ -2,39 +2,21 @@ import Foundation
 import AppKit
 
 struct Actions {
-    static func showInFinder(node: FileSystemNode) {
-        if let url = node.url {
-            NSWorkspace.shared.activateFileViewerSelecting([url])
-        }
+    static func showInFinder(path: String) {
+        NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)])
     }
     
-    static func copyPath(node: FileSystemNode) {
-        if let url = node.url {
-            let pasteboard = NSPasteboard.general
-            pasteboard.clearContents()
-            pasteboard.setString(url.path, forType: .string)
-        }
-    }
-    
-    static func copyPath(nodes: [FileSystemNode]) {
-        let paths = nodes.compactMap { $0.url?.path }.joined(separator: "\n")
+    static func copyPaths(_ paths: [String]) {
         guard !paths.isEmpty else { return }
-        
         let pasteboard = NSPasteboard.general
         pasteboard.clearContents()
-        pasteboard.setString(paths, forType: .string)
+        pasteboard.setString(paths.joined(separator: "\n"), forType: .string)
     }
     
-    static func selectFolder() -> URL? {
-        let panel = NSOpenPanel()
-        panel.canChooseFiles = false
-        panel.canChooseDirectories = true
-        panel.allowsMultipleSelection = false
-        panel.message = "Select a folder to scan"
-        
-        if panel.runModal() == .OK {
-            return panel.url
-        }
-        return nil
+    /// Returns the URL if `path` (already normalised) points to an existing directory.
+    static func existingDirectoryURL(atPath path: String) -> URL? {
+        var isDir: ObjCBool = false
+        guard !path.isEmpty, FileManager.default.fileExists(atPath: path, isDirectory: &isDir), isDir.boolValue else { return nil }
+        return URL(fileURLWithPath: path, isDirectory: true)
     }
 }

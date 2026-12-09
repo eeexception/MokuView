@@ -10,7 +10,9 @@ A fast, modern macOS application designed to analyze your disk space, visualize 
 ![App View](assets/app_view.png)
 
 ## Features
-- Fast asynchronous disk scanning and analysis.
+- Fast parallel disk scanning and analysis.
+- Tiny memory footprint: only a summary tree of the folders that matter is kept in RAM (a disk with 11 million
+  files costs about 100 MB), and nothing is ever written to disk — the app stays usable when the drive is full.
 - Intuitive directory navigation with accurate size calculations.
 - Native macOS UI with precise file system integration.
 - Smooth context menu support for quick actions (e.g., move files to Trash). 
@@ -50,6 +52,26 @@ After this, the app will open normally with a double-click.
    ./tools/build.sh
    ```
    The build will be located at `build/Release/MokuView.app`.
+
+   The app is signed ad-hoc ("Sign to Run Locally"), so no Apple Developer certificate or
+   team is required to build and run it on your own Mac.
+
+### Disk access permissions
+Moku View reads the whole disk, so macOS asks for consent for every protected location
+(Desktop, Documents, other apps' data, …) and the scan waits until each prompt is answered.
+To avoid the prompts, add the app in **System Settings → Privacy & Security → Full Disk Access**.
+An ad-hoc signed build gets a new identity every time it is rebuilt, so the permission has to be
+granted again after each local rebuild.
+
+## Architecture
+
+- **Summary tree** (`DirNode`, owned by `FileStore`): folders only, and only those of at least 1 MB. Files and
+  smaller folders are folded into the totals of their parent, so sizes and counts stay exact.
+- **Live listing** (`ListingController`): the content of the folder being viewed is read from disk on demand,
+  so every file is shown with its exact size; folders too small for the tree are measured on the fly.
+- **Scanner** (`DirectoryScanner`): stateless and parallel. It builds detached subtrees in the background and
+  `FileStore` splices them into the tree on the main thread — the UI never sees a half-built node.
+- Locations are plain paths (no object ids), so selection and history survive rescans.
 
 ## Development Tools
 

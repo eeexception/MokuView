@@ -1,7 +1,28 @@
 import SwiftUI
 
+/// Reads the scan progress straight from the store so that progress ticks
+/// re-render only the status bar, not the whole window.
+struct StatusBarContainer: View {
+    let store: FileStore
+
+    var body: some View {
+        StatusBarView(
+            isScanning: store.isScanning,
+            wasCancelled: store.scanWasCancelled,
+            unreadableFolders: store.unreadableFolders,
+            progress: store.scanProgress,
+            currentPath: store.currentScannedPath,
+            filesScanned: store.totalFilesScanned,
+            bytesScanned: store.totalBytesScanned,
+            onCancel: { store.cancelScan() }
+        )
+    }
+}
+
 struct StatusBarView: View {
     let isScanning: Bool
+    var wasCancelled: Bool = false
+    var unreadableFolders: Int = 0
     let progress: Double      // 0…1
     let currentPath: String
     let filesScanned: Int
@@ -57,11 +78,15 @@ struct StatusBarView: View {
                     .buttonStyle(.plain)
                     .help("Cancel scan")
                 } else {
-                    Image(systemName: "checkmark.circle.fill")
+                    Image(systemName: wasCancelled ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
                         .font(.caption)
-                        .foregroundColor(filesScanned > 0 ? .green : .secondary)
+                        .foregroundColor(wasCancelled ? .orange : (filesScanned > 0 ? .green : .secondary))
 
-                    if filesScanned > 0 {
+                    if wasCancelled {
+                        Text("Scan cancelled · sizes are incomplete · \(filesScanned) files · \(ByteCountFormatter.formattedSize(bytesScanned))")
+                            .font(.caption.monospacedDigit())
+                            .foregroundColor(.secondary)
+                    } else if filesScanned > 0 {
                         Text("Done · \(filesScanned) files · \(ByteCountFormatter.formattedSize(bytesScanned))")
                             .font(.caption.monospacedDigit())
                             .foregroundColor(.secondary)
@@ -69,6 +94,13 @@ struct StatusBarView: View {
                         Text("Ready")
                             .font(.caption)
                             .foregroundColor(.secondary)
+                    }
+
+                    if unreadableFolders > 0 {
+                        Text("· \(unreadableFolders) folders could not be read")
+                            .font(.caption.monospacedDigit())
+                            .foregroundColor(.orange)
+                            .help("macOS denied access to these folders, so their content is not counted. Grant Full Disk Access in System Settings → Privacy & Security to include them.")
                     }
 
                     Spacer()
@@ -128,6 +160,8 @@ private struct ScanProgressBar: View {
                         .frame(width: geo.size.width * 0.3)
                         .offset(x: shimmerOffset * geo.size.width)
                         .onAppear {
+                            // Restart from the left edge on every new scan.
+                            shimmerOffset = -1
                             withAnimation(
                                 .linear(duration: 1.6)
                                 .repeatForever(autoreverses: false)

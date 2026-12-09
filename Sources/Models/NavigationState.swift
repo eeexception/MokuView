@@ -4,9 +4,9 @@ import Observation
 @Observable
 @MainActor
 final class NavigationState {
-    var selection: FileSystemNode.ID?
-    var expandedIds: Set<FileSystemNode.ID> = []
-    
-    var history: [FileSystemNode.ID] = []
-    var isNavigatingBack = false
+    /// Absolute path of the directory being viewed.
+    var selection: String?
+    /// Paths of the expanded sidebar rows.
+    var expandedIds: Set<String> = []
+    var history: [String] = []
 }

@@ -1,61 +1,79 @@
 import Foundation
 
+/// Moves between directories. Locations are plain paths, so they stay valid across rescans.
 @MainActor
 final class NavigationController {
     let state: NavigationState
     let store: FileStore
+    let listing: ListingController
     
     private let maxHistorySize = 100
     
-    init(state: NavigationState, store: FileStore) {
+    init(state: NavigationState, store: FileStore, listing: ListingController) {
         self.state = state
         self.store = store
+        self.listing = listing
     }
     
     var canGoBack: Bool { !state.history.isEmpty }
     
     var canGoUp: Bool {
-        guard let sel = state.selection, let node = store.findNode(by: sel) else { return false }
-        return sel != store.rootNode?.id && node.parent != nil
+        guard let selection = state.selection, let root = store.rootNode?.path else { return false }
+        return selection != root && PathUtil.isPath(selection, inside: root)
     }
     
     func goBack() {
-        if let last = state.history.popLast() {
-            state.isNavigatingBack = true
-            state.selection = last
+        while let last = state.history.popLast() {
+            if last != state.selection, store.contains(path: last) {
+                select(last, recordHistory: false)
+                return
+            }
         }
     }
     
     func goUp() {
-        if let sel = state.selection, let node = store.findNode(by: sel), let parent = node.parent {
-            setSelection(parent.id)
+        guard canGoUp, let selection = state.selection else { return }
+        setSelection(PathUtil.parent(of: selection))
+    }
+    
+    func setSelection(_ path: String?) {
+        select(path, recordHistory: true)
+    }
+    
+    /// Starts over on a new tree (e.g. after scanning another volume).
+    func reset(to path: String?) {
+        state.history.removeAll()
+        state.expandedIds.removeAll()
+        state.selection = nil
+        select(path, recordHistory: false)
+    }
+    
+    /// Leaves every location at or below `path` (it was removed), falling back to its parent.
+    func locationRemoved(_ path: String) {
+        state.history.removeAll { PathUtil.isPath($0, inside: path) }
+        state.expandedIds = state.expandedIds.filter { !PathUtil.isPath($0, inside: path) }
+        if let selection = state.selection, PathUtil.isPath(selection, inside: path) {
+            select(PathUtil.parent(of: path), recordHistory: false)
         }
     }
     
-    func setSelection(_ id: FileSystemNode.ID?) {
-        let oldValue = state.selection
-        
-        if let old = oldValue, !state.isNavigatingBack {
+    func setExpandedIds(_ ids: Set<String>) {
+        state.expandedIds = ids
+    }
+    
+    private func select(_ path: String?, recordHistory: Bool) {
+        if recordHistory, let old = state.selection, old != path {
             state.history.append(old)
             if state.history.count > maxHistorySize {
                 state.history.removeFirst(state.history.count - maxHistorySize)
             }
         }
         
-        state.isNavigatingBack = false
-        state.selection = id
+        state.selection = path
         
-        if let newId = id, let node = store.findNode(by: newId) {
-            let ancestors = node.ancestorIdsFromRoot
-            state.expandedIds.formUnion(ancestors)
-            
-            Task {
-                await store.shallowScan(node: node)
-            }
+        if let path, let root = store.rootNode?.path {
+            state.expandedIds.formUnion(PathUtil.chain(from: root, to: path))
         }
-    }
-    
-    func setExpandedIds(_ ids: Set<FileSystemNode.ID>) {
-        state.expandedIds = ids
+        listing.show(path: path)
     }
 }

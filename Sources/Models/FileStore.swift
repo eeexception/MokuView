@@ -1,458 +1,355 @@
 import Foundation
 import Observation
 
-// ─────────────────────────────────────────────────────────────
-// ScanActor: all tree mutation happens here, NEVER on MainActor
-// ─────────────────────────────────────────────────────────────
-actor ScanActor {
-
-    private static let resourceKeys: [URLResourceKey] = [
-        .fileSizeKey,
-        .isDirectoryKey,
-        .isSymbolicLinkKey,
-        .totalFileAllocatedSizeKey,
-        .fileAllocatedSizeKey,
-        .contentModificationDateKey
-    ]
-    
-    private let ignoredPaths: Set<String>
-    private let provider: FileSystemProviderType
-
-    init(
-        provider: FileSystemProviderType = LocalFileSystemProvider(),
-        ignoredPaths: Set<String> = [
-            "/System/Volumes",
-            "/.Spotlight-V100",
-            "/.fseventsd",
-            "/.DocumentRevisions-V100",
-            "/.MobileBackups",
-            "/.vol",
-            "/dev",
-            "/net",
-            "/home"
-        ]
-    ) {
-        self.provider = provider
-        self.ignoredPaths = ignoredPaths
-    }
-
-    /// Populates `node.children` from the file system. No-op if already loaded or loading.
-    func shallowScan(node: FileSystemNode, showHiddenFiles: Bool = true) async {
-        guard node.isDirectory, let url = node.url, node.children == nil, !node.isLoading else { return }
-
-        node.isLoading = true
-        defer { node.isLoading = false }
-
-        // Read the directory's own metadata (mdate, permissions) if not yet set
-        if node.modificationDate == nil {
-            if let res = try? provider.resourceValues(for: url, keys: [.contentModificationDateKey]) {
-                node.modificationDate = res.contentModificationDate
-            }
-            node.posixPermissions = provider.posixPermissions(for: url)
-        }
-
-        let keys = Self.resourceKeys
-
-        var options: FileManager.DirectoryEnumerationOptions = []
-        if !showHiddenFiles {
-            options.insert(.skipsHiddenFiles)
-        }
-
-        guard let contents = try? provider.contentsOfDirectory(
-            at: url,
-            includingPropertiesForKeys: keys,
-            options: options
-        ) else {
-            node.children = []
-            return
-        }
-
-        var newChildren: [FileSystemNode] = []
-        for childURL in contents {
-            guard let resources = try? provider.resourceValues(for: childURL, keys: Set(keys)) else { continue }
-
-            if resources.isSymbolicLink == true { continue }
-
-            let path = childURL.path
-            if self.ignoredPaths.contains(path) { continue }
-
-            let isDir = resources.isDirectory ?? false
-
-            var allocatedSize: Int64 = 0
-            var logicalSize: Int64 = 0
-
-            if !isDir {
-                // Logical (apparent) size
-                logicalSize = Int64(resources.fileSize ?? 0)
-                // Allocated (disk) size — block-aligned
-                if let bytes = resources.totalFileAllocatedSize {
-                    allocatedSize = Int64(bytes)
-                } else if let bytes = resources.fileAllocatedSize {
-                    allocatedSize = Int64(bytes)
-                } else {
-                    allocatedSize = logicalSize
-                }
-            }
-
-            let child = FileSystemNode(
-                name: childURL.lastPathComponent,
-                size: allocatedSize,
-                logicalSize: logicalSize,
-                isDirectory: isDir,
-                url: childURL,
-                children: nil
-            )
-            child.modificationDate = resources.contentModificationDate
-            child.posixPermissions = provider.posixPermissions(for: childURL)
-
-            newChildren.append(child)
-        }
-
-        newChildren.sort { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
-        for child in newChildren { child.parent = node }
-        node.children = newChildren
-    }
-
-    /// Recursively computes sizes for every node in the subtree rooted at `node`.
-    func deepScan(
-        node: FileSystemNode,
-        showHiddenFiles: Bool = true,
-        onProgress: @Sendable @escaping (String, Int64, Int) -> Void
-    ) async -> Int64 {
-        if Task.isCancelled { return 0 }
-
-        await shallowScan(node: node, showHiddenFiles: showHiddenFiles)
-
-        guard let children = node.children, !children.isEmpty else {
-            node.cachedFilesCount = node.isDirectory ? 0 : 1
-            node.cachedFoldersCount = 0
-            return node.size
-        }
-
-        var dirs: [FileSystemNode] = []
-        var filesAllocatedTotal: Int64 = 0
-        var filesLogicalTotal: Int64 = 0
-        var fileCount: Int = 0
-
-        for child in children {
-            if child.isDirectory {
-                dirs.append(child)
-            } else {
-                filesAllocatedTotal += child.size
-                filesLogicalTotal += child.logicalSize
-                fileCount += 1
-                child.cachedFilesCount = 1
-                child.cachedFoldersCount = 0
-            }
-        }
-
-        if fileCount > 0 {
-            onProgress(node.url?.path ?? node.name, filesAllocatedTotal, fileCount)
-        }
-
-        var totalAllocated: Int64 = filesAllocatedTotal
-
-        if !dirs.isEmpty {
-            let batchSize = min(dirs.count, 8)
-            
-            await withTaskGroup(of: Int64.self) { group in
-                var index = 0
-                
-                for _ in 0..<batchSize where index < dirs.count {
-                    let dir = dirs[index]
-                    index += 1
-                    group.addTask {
-                        return await self.deepScan(node: dir, showHiddenFiles: showHiddenFiles, onProgress: onProgress)
-                    }
-                }
-                
-                for await childSize in group {
-                    totalAllocated += childSize
-                    if index < dirs.count {
-                        let dir = dirs[index]
-                        index += 1
-                        group.addTask {
-                            return await self.deepScan(node: dir, showHiddenFiles: showHiddenFiles, onProgress: onProgress)
-                        }
-                    }
-                }
-            }
-        }
-
-        node.size = totalAllocated
-        // Aggregate logical sizes from all children (dirs already have their logicalSize set by deepScan)
-        node.logicalSize = filesLogicalTotal + dirs.reduce(0) { $0 + $1.logicalSize }
-        node.cachedFilesCount = children.reduce(0) { $0 + $1.cachedFilesCount }
-        node.cachedFoldersCount = dirs.count + dirs.reduce(0) { $0 + $1.cachedFoldersCount }
-        node.children = node.children?.sorted { $0.size > $1.size }
-
-        return totalAllocated
-    }
-
-}
-
-// ─────────────────────────────────────────────────────────────
-// FileStore: @Observable, always accessed from the UI / MainActor
-// ─────────────────────────────────────────────────────────────
+/// Owns the summary tree (`DirNode`) and the scan life cycle. MainActor only.
+///
+/// Scans never touch the attached tree from the background: `DirectoryScanner` hands
+/// back detached `Subtree` values and this class splices them in on the MainActor.
 @Observable
 @MainActor
 final class FileStore {
-    var rootNode: FileSystemNode?
-    var isScanning: Bool = false
-    var currentScannedPath: String = ""
-    var totalBytesScanned: Int64 = 0
-    var totalFilesScanned: Int = 0
-    var scanProgress: Double = 0
+    private(set) var rootNode: DirNode?
+    private(set) var isScanning = false
+    /// `true` when the last scan was stopped by the user, i.e. the tree is incomplete.
+    private(set) var scanWasCancelled = false
+    private(set) var currentScannedPath = ""
+    private(set) var totalBytesScanned: Int64 = 0
+    private(set) var totalFilesScanned = 0
+    /// Directories the last scan could not read (typically: no Full Disk Access).
+    private(set) var unreadableFolders = 0
+    private(set) var scanProgress: Double = 0
 
-    /// O(1) node lookup by ID — built after scan completes
-    private(set) var nodeIndex: [UUID: FileSystemNode] = [:]
+    /// Bumped whenever the tree changes. `DirNode` is not observable, so views depend on this.
+    private(set) var treeRevision = 0
 
-    private var scanTask: Task<Void, Never>?
     let provider: FileSystemProviderType
-    private let scanActor: ScanActor
+    let scanner: DirectoryScanner
+    /// Directories below this size are folded into their parent instead of being kept as nodes.
+    let pruneThreshold: Int64
 
-    init(provider: FileSystemProviderType = LocalFileSystemProvider()) {
+    @ObservationIgnored private var scanTask: Task<Void, Never>?
+    @ObservationIgnored private var tickerTask: Task<Void, Never>?
+    /// Identifies the current scan; results from older scans are dropped.
+    @ObservationIgnored private var generation = 0
+    /// Directories whose children changed size and must be re-sorted.
+    @ObservationIgnored private var needsSort: [ObjectIdentifier: DirNode] = [:]
+    @ObservationIgnored private var treeDirty = false
+    @ObservationIgnored private var listingsInFlight = 0
+    @ObservationIgnored private var unitsTotal = 0
+    @ObservationIgnored private var unitsDone = 0
+    /// Directories at `listedDepth` waiting to be deep-scanned by the worker pool.
+    @ObservationIgnored private var pendingUnits: [DirNode] = []
+    @ObservationIgnored private var nextUnit = 0
+    @ObservationIgnored private var cachedModificationDate: (path: String, date: Date?)?
+
+    /// Directories above this depth are listed and shown immediately (and never pruned);
+    /// each directory at this depth is scanned off-main as one unit and attached when done.
+    static let listedDepth = 4
+
+    init(provider: FileSystemProviderType = LocalFileSystemProvider(), pruneThreshold: Int64 = DirectoryScanner.defaultPruneThreshold) {
         self.provider = provider
-        self.scanActor = ScanActor(provider: provider)
+        self.scanner = DirectoryScanner(provider: provider)
+        self.pruneThreshold = pruneThreshold
     }
 
-    // MARK: - Public API
+    // MARK: - Scanning
 
     func startScan(url: URL) {
-        resetScanState(path: url.path)
-
-        let root = FileSystemNode(
-            name: url.path == "/" ? "Macintosh HD" : url.lastPathComponent,
-            isDirectory: true,
-            url: url
-        )
+        let root = DirNode(rootURL: url)
+        let gen = beginScan(path: root.path)
         rootNode = root
+        treeRevision += 1
 
-        scanTask = Task.detached(priority: .utility) { [weak self] in
-            guard let self else { return }
-
-            await self.scanActor.shallowScan(node: root)
-            await MainActor.run { [weak self] in
-                guard let self else { return }
-                self.nodeIndex = [root.id: root]
-                if let children = root.children {
-                    for child in children {
-                        self.nodeIndex[child.id] = child
-                    }
-                }
-            }
-
-            guard !Task.isCancelled else { return }
-
-            let accumulator = ProgressAccumulator()
-            let throttle = ThrottleBox(interval: 0.1)
-
-            _ = await self.scanActor.deepScan(node: root, onProgress: self.makeProgressCallback(accumulator: accumulator, throttle: throttle))
-
-            let finalSnap = accumulator.snapshot()
-            await MainActor.run { [weak self] in
-                guard let self else { return }
-                self.finishScanState(finalSnap: finalSnap)
-                if let root = self.rootNode {
-                    self.nodeIndex.removeAll(keepingCapacity: true)
-                    self.buildIndex(from: root)
-                }
-            }
+        let progress = ScanProgress()
+        startTicker(progress: progress, generation: gen)
+        scanTask = Task(priority: .userInitiated) { [weak self] in
+            await self?.scanAttached(root, depth: 0, generation: gen, progress: progress)
+            await self?.scanPendingUnits(generation: gen, progress: progress)
+            guard let self, self.isCurrent(gen) else { return }
+            root.markSubtreeComplete()
+            self.finishScan(generation: gen, progress: progress)
         }
     }
-    
+
     func cancelScan() {
+        guard isScanning else { return }
+        generation += 1
         scanTask?.cancel()
         scanTask = nil
+        tickerTask?.cancel()
+        tickerTask = nil
+        pendingUnits = []
+        nextUnit = 0
         isScanning = false
+        scanWasCancelled = true
+        scanProgress = 0
         currentScannedPath = ""
+        treeDirty = true
+        flushTreeChanges()
+        Self.releaseFreedMemory()
     }
 
-    func refreshNode(_ node: FileSystemNode) {
-        resetScanState(path: node.url?.path ?? "")
+    /// Rescans the directory at `path` and swaps the fresh subtree in; the old numbers
+    /// stay visible until then. `completion` runs once the tree has changed.
+    /// Ignored while another scan runs or if the directory is not part of the tree.
+    func rescan(path: String, completion: (@MainActor () -> Void)? = nil) {
+        guard !isScanning, let node = node(atPath: path) else {
+            completion?()
+            return
+        }
+        if node.isRoot {
+            startScan(url: node.url)
+            completion?()
+            return
+        }
 
-        scanTask = Task.detached(priority: .utility) { [weak self] in
-            guard let self else { return }
+        let url = node.url
+        let prunable = node.depth >= Self.listedDepth
+        let gen = beginScan(path: path)
+        let progress = ScanProgress()
+        startTicker(progress: progress, generation: gen)
+        let scanner = self.scanner
+        let threshold = pruneThreshold
 
-            await MainActor.run { [weak self] in
-                guard let self else { return }
-                if let children = node.children {
-                    for child in children {
-                        self.removeFromIndex(child)
-                    }
-                }
-                node.children = nil
-                self.nodeIndex[node.id] = node
-            }
-            
-            let oldSize = await MainActor.run { node.size }
-            let oldLogical = await MainActor.run { node.logicalSize }
-            let oldFiles = await MainActor.run { node.cachedFilesCount }
-            let oldFolders = await MainActor.run { node.cachedFoldersCount }
-
-            let accumulator = ProgressAccumulator()
-            let throttle = ThrottleBox(interval: 0.1)
-
-            let newSize = await self.scanActor.deepScan(node: node, onProgress: self.makeProgressCallback(accumulator: accumulator, throttle: throttle))
-
-            guard !Task.isCancelled else { return }
-
-            let finalSnap = accumulator.snapshot()
-            
-            await MainActor.run { [weak self] in
-                guard let self else { return }
-                
-                let diffSize = newSize - oldSize
-                let diffLogical = node.logicalSize - oldLogical
-                let diffFiles = node.cachedFilesCount - oldFiles
-                let diffFolders = node.cachedFoldersCount - oldFolders
-                
-                var ancestor = node.parent
-                while let a = ancestor {
-                    a.size += diffSize
-                    a.logicalSize += diffLogical
-                    a.cachedFilesCount += diffFiles
-                    a.cachedFoldersCount += diffFolders
-                    ancestor = a.parent
-                }
-                
-                self.finishScanState(finalSnap: finalSnap)
-                
-                if let children = node.children {
-                    for child in children {
-                        self.buildIndex(from: child)
-                    }
-                }
-            }
+        scanTask = Task(priority: .userInitiated) { [weak self] in
+            let subtree = await scanner.scanSubtree(at: url, pruneBelow: threshold, parallelDepth: 2, progress: progress)
+            guard let self, self.isCurrent(gen) else { return }
+            self.attach(subtree, to: node, complete: true, prunable: prunable)
+            self.finishScan(generation: gen, progress: progress)
+            completion?()
         }
     }
 
-    /// Loads children for `node` if not already loaded or loading.
-    /// - Thread-safe: `ScanActor.shallowScan` uses `node.isLoading` to prevent duplicate scans.
-    /// - After completion, updates `nodeIndex` cache with new children.
-    func shallowScan(node: FileSystemNode) async {
-        // Skip if already loaded OR currently being scanned (isLoading prevents duplicate I/O)
-        guard node.children == nil, !node.isLoading else { return }
-        await scanActor.shallowScan(node: node)
-        // Update nodeIndex cache with newly loaded children
-        if let children = node.children {
+    // MARK: - Tree access
+
+    /// The kept node for an absolute path, if any. Small directories have no node of their own.
+    func node(atPath path: String) -> DirNode? {
+        rootNode?.descendant(atPath: path)
+    }
+
+    /// The deepest kept node at or above `path`.
+    func nearestNode(atOrAbove path: String) -> DirNode? {
+        rootNode?.nearestNode(atOrAbove: path)
+    }
+
+    /// `true` if `path` lies inside the scanned root.
+    func contains(path: String) -> Bool {
+        guard let rootNode else { return false }
+        return PathUtil.isPath(path, inside: rootNode.path)
+    }
+
+    /// Updates the tree after an item directly inside `directoryPath` was removed from disk.
+    /// `totals` is what the item occupied (`nil` = unknown; a kept node's own totals are used if there is one).
+    func itemRemoved(named name: String, isDirectory: Bool, totals: Totals?, fromDirectory directoryPath: String) {
+        guard let anchor = nearestNode(atOrAbove: directoryPath) else { return }
+        let directoryNode = anchor.path == directoryPath ? anchor : nil
+
+        var removed = totals
+        if isDirectory, let directoryNode {
+            if let child = directoryNode.child(named: name) {
+                removed = removed ?? child.totals
+                directoryNode.removeChild(child)
+            } else {
+                directoryNode.prunedFolders = max(0, directoryNode.prunedFolders - 1)
+            }
+        }
+
+        if var removed {
+            if isDirectory { removed.folders += 1 }
+            var current: DirNode? = anchor
+            while let node = current {
+                node.totals = (node.totals - removed).clamped
+                if let parent = node.parent { needsSort[ObjectIdentifier(parent)] = parent }
+                current = node.parent
+            }
+        }
+        cachedModificationDate = nil
+        treeDirty = true
+        flushTreeChanges()
+    }
+
+    /// Modification date of a directory, read from disk on demand (shown only for the current one).
+    func modificationDate(forPath path: String) -> Date? {
+        if let cached = cachedModificationDate, cached.path == path { return cached.date }
+        let url = URL(fileURLWithPath: path, isDirectory: true)
+        let date = (try? provider.resourceValues(for: url, keys: [.contentModificationDateKey]))?.contentModificationDate
+        cachedModificationDate = (path, date)
+        return date
+    }
+
+    // MARK: - Scanning internals
+
+    private func isCurrent(_ gen: Int) -> Bool {
+        gen == generation && !Task.isCancelled
+    }
+
+    /// Phase 1 — lists the top levels of the tree and shows them right away.
+    /// Directories at `listedDepth` are only queued; `scanPendingUnits` sizes them.
+    private func scanAttached(_ node: DirNode, depth: Int, generation gen: Int, progress: ScanProgress) async {
+        guard isCurrent(gen) else { return }
+
+        if depth >= Self.listedDepth {
+            pendingUnits.append(node)
+            unitsTotal += 1
+            return
+        }
+
+        listingsInFlight += 1
+        let subtree = await scanner.shallow(at: node.url, progress: progress)
+        guard isCurrent(gen) else { return }
+        listingsInFlight -= 1
+        attach(subtree, to: node, complete: false, prunable: false)
+
+        let children = node.children
+        guard !children.isEmpty else { return }
+        await withTaskGroup(of: Void.self) { group in
             for child in children {
-                nodeIndex[child.id] = child
+                group.addTask { @MainActor [weak self] in
+                    await self?.scanAttached(child, depth: depth + 1, generation: gen, progress: progress)
+                }
             }
         }
     }
-    
-    func deleteNode(_ node: FileSystemNode) -> Result<Void, Error> {
-        guard let url = node.url else {
-            return .failure(NSError(domain: "MokuView", code: 1, userInfo: [
-                NSLocalizedDescriptionKey: "Node has no file URL"
-            ]))
-        }
-        
-        do {
-            try provider.trashItem(at: url, resultingItemURL: nil)
-        } catch {
-            return .failure(error)
-        }
-        
-        if let parent = node.parent {
-            parent.children?.removeAll { $0.id == node.id }
-            var ancestor: FileSystemNode? = parent
-            while let a = ancestor {
-                a.size -= node.size
-                a.logicalSize -= node.logicalSize
-                a.cachedFilesCount -= node.cachedFilesCount
-                a.cachedFoldersCount -= (node.isDirectory ? 1 : 0) + node.cachedFoldersCount
-                ancestor = a.parent
+
+    /// Phase 2 — a fixed pool of workers deep-scans the queued directories off the main
+    /// thread and splices each result in when it is complete. A bounded pool (rather than
+    /// one task per directory) keeps the scan's own memory use flat however big the disk is.
+    private func scanPendingUnits(generation gen: Int, progress: ScanProgress) async {
+        guard isCurrent(gen), !pendingUnits.isEmpty else { return }
+        let workers = max(2, ProcessInfo.processInfo.activeProcessorCount)
+        await withTaskGroup(of: Void.self) { group in
+            for _ in 0..<workers {
+                group.addTask { @MainActor [weak self] in
+                    while let self, self.isCurrent(gen), self.nextUnit < self.pendingUnits.count {
+                        let node = self.pendingUnits[self.nextUnit]
+                        self.nextUnit += 1
+                        let subtree = await self.scanner.scanSubtree(at: node.url, pruneBelow: self.pruneThreshold, parallelDepth: 1, progress: progress)
+                        guard self.isCurrent(gen) else { return }
+                        self.unitsDone += 1
+                        self.attach(subtree, to: node, complete: true, prunable: true)
+                    }
+                }
             }
         }
-        
-        removeFromIndex(node)
-        return .success(())
-    }
-
-    func findNode(by id: UUID) -> FileSystemNode? {
-        if let found = nodeIndex[id] { return found }
-        // Fallback: if deepScan populated a node but hasn't yet rebuilt the index
-        return rootNode?.findNode(by: id)
-    }
-    
-    /// Asynchronously resolves a node by its Unix path.
-    /// If intermediate directories are not scanned, it performs shallow scans along the way.
-    func resolveNode(byPath targetPath: String) async -> FileSystemNode? {
-        guard let root = rootNode, let rootURL = root.url else { return nil }
-        
-        let rootPath = rootURL.path
-        if targetPath == rootPath { return root }
-        // Ensure the path is within the current root volume
-        guard targetPath.hasPrefix(rootPath == "/" ? "/" : rootPath + "/") else { return nil }
-        
-        var relativePath = targetPath
-        if rootPath != "/" {
-            relativePath = String(targetPath.dropFirst(rootPath.count))
-        }
-        let components = relativePath.components(separatedBy: "/").filter { !$0.isEmpty }
-        
-        var currentNode = root
-        for component in components {
-            if currentNode.children == nil {
-                await shallowScan(node: currentNode)
-            }
-            guard let children = currentNode.children else { return nil }
-            guard let nextNode = children.first(where: { $0.url?.lastPathComponent == component }) else { return nil }
-            currentNode = nextNode
-        }
-        
-        return currentNode
-    }
-
-    private func buildIndex(from node: FileSystemNode) {
-        nodeIndex[node.id] = node
-        guard let children = node.children else { return }
-        for child in children {
-            buildIndex(from: child)
-        }
-    }
-    
-    private func removeFromIndex(_ node: FileSystemNode) {
-        nodeIndex.removeValue(forKey: node.id)
-        guard let children = node.children else { return }
-        for child in children {
-            removeFromIndex(child)
+        if gen == generation {
+            pendingUnits = []
+            nextUnit = 0
         }
     }
 
-    private func resetScanState(path: String) {
+    /// Splices a detached scan result into the attached tree, replacing whatever
+    /// `node` contained before and propagating the size change to its ancestors.
+    private func attach(_ subtree: Subtree, to node: DirNode, complete: Bool, prunable: Bool) {
+        // The node may have been removed (trashed) while its scan was running.
+        guard let rootNode, node.root === rootNode else { return }
+
+        let delta = subtree.totals - node.totals
+        node.adopt(subtree)
+        node.isComplete = complete
+
+        var ancestor = node.parent
+        while let a = ancestor {
+            a.totals += delta
+            needsSort[ObjectIdentifier(a)] = a
+            ancestor = a.parent
+        }
+
+        // Too small to be worth a node: its size is already part of the ancestors' totals.
+        if prunable, node.totals.size < pruneThreshold, let parent = node.parent {
+            parent.removeChild(node)
+            parent.prunedFolders += 1
+        }
+        treeDirty = true
+    }
+
+    private func beginScan(path: String) -> Int {
+        generation += 1
         scanTask?.cancel()
+        tickerTask?.cancel()
+        needsSort.removeAll()
+        listingsInFlight = 0
+        unitsTotal = 0
+        unitsDone = 0
+        pendingUnits = []
+        nextUnit = 0
         totalBytesScanned = 0
         totalFilesScanned = 0
+        unreadableFolders = 0
         scanProgress = 0
         isScanning = true
+        scanWasCancelled = false
         currentScannedPath = path
+        cachedModificationDate = nil
+        return generation
     }
 
-    private func finishScanState(finalSnap: (bytes: Int64, files: Int, dirs: Int)) {
-        self.isScanning = false
-        self.scanProgress = 1.0
-        self.currentScannedPath = ""
-        self.totalBytesScanned = finalSnap.bytes
-        self.totalFilesScanned = finalSnap.files
+    private func finishScan(generation gen: Int, progress: ScanProgress) {
+        guard gen == generation else { return }
+        tickerTask?.cancel()
+        tickerTask = nil
+        scanTask = nil
+        let snap = progress.snapshot()
+        totalBytesScanned = snap.bytes
+        totalFilesScanned = snap.files
+        unreadableFolders = snap.unreadable
+        isScanning = false
+        scanProgress = 1.0
+        currentScannedPath = ""
+        treeDirty = true
+        flushTreeChanges()
+        Self.releaseFreedMemory()
     }
 
-    private func makeProgressCallback(accumulator: ProgressAccumulator, throttle: ThrottleBox) -> @Sendable (String, Int64, Int) -> Void {
-        return { path, bytes, count in
-            accumulator.add(bytes: bytes, files: count)
-            guard throttle.shouldUpdate() else { return }
-            let snap = accumulator.snapshot()
-            let p = path
-            Task { @MainActor [weak self] in
-                guard let self, !Task.isCancelled else { return }
-                self.currentScannedPath = p
-                self.totalBytesScanned = snap.bytes
-                self.totalFilesScanned = snap.files
-                let n = Double(snap.dirs)
-                self.scanProgress = 1.0 - 1.0 / (1.0 + log2(1.0 + n / 10.0))
+    /// A scan churns through a lot of short-lived memory. The allocator would keep those
+    /// freed pages around; hand them back so the app's footprint is just the summary tree.
+    private static func releaseFreedMemory() {
+        Task.detached(priority: .utility) {
+            malloc_zone_pressure_relief(nil, 0)
+        }
+    }
+
+    /// Publishes scan progress and batched tree changes to the UI a few times per second.
+    private func startTicker(progress: ScanProgress, generation gen: Int) {
+        tickerTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 200_000_000)
+                guard let self, !Task.isCancelled, self.generation == gen, self.isScanning else { return }
+                self.publishProgress(progress)
+                self.flushTreeChanges()
             }
+        }
+    }
+
+    private func publishProgress(_ progress: ScanProgress) {
+        let snap = progress.snapshot()
+        totalBytesScanned = snap.bytes
+        totalFilesScanned = snap.files
+        unreadableFolders = snap.unreadable
+        if let path = progress.lastPath() { currentScannedPath = path }
+
+        let fraction: Double
+        if unitsTotal > 0, listingsInFlight == 0 {
+            fraction = 0.05 + 0.95 * Double(unitsDone) / Double(unitsTotal)
+        } else if unitsTotal > 0 {
+            // Still discovering the top levels: no reliable total yet.
+            fraction = 0.05
+        } else {
+            // Single-subtree rescan: no unit count, approach 1 asymptotically.
+            fraction = 1.0 - 1.0 / (1.0 + log2(1.0 + Double(snap.directories) / 10.0))
+        }
+        scanProgress = min(0.99, max(scanProgress, fraction))
+    }
+
+    /// Re-sorts directories whose children changed and tells the UI to redraw.
+    private func flushTreeChanges() {
+        if !needsSort.isEmpty {
+            for node in needsSort.values { node.sortChildren() }
+            needsSort.removeAll(keepingCapacity: true)
+            treeDirty = true
+        }
+        if treeDirty {
+            treeDirty = false
+            treeRevision += 1
         }
     }
 }

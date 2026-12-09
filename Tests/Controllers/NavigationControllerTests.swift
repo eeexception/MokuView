@@ -3,64 +3,84 @@ import XCTest
 
 @MainActor
 final class NavigationControllerTests: XCTestCase {
-    var store: FileStore!
-    var provider: MockFileSystemProvider!
-    var state: NavigationState!
-    var controller: NavigationController!
-    
+    private var store: FileStore!
+    private var state: NavigationState!
+    private var controller: NavigationController!
+
     override func setUp() async throws {
-        provider = MockFileSystemProvider()
-        store = FileStore(provider: provider)
+        let fs = MockFileSystemProvider()
+        fs.addFile("/a/x/file", size: 10)
+        fs.addFile("/b/file", size: 20)
+        store = FileStore(provider: fs, pruneThreshold: 0)
         state = NavigationState()
-        
-        // Setup mock tree structure
-        let root = FileSystemNode(name: "Root", isDirectory: true, url: URL(fileURLWithPath: "/"))
-        root.size = 100
-        
-        if let rootUrl = root.url {
-            let child1Url = URL(fileURLWithPath: "/Child1")
-            let child2Url = URL(fileURLWithPath: "/Child2")
-            
-            provider.mockedVolumes = [rootUrl]
-            provider.mockedResources[rootUrl] = FileSystemResourceValues(volumeAvailableCapacity: 100)
-            
-            provider.mockedContents[rootUrl] = [child1Url, child2Url]
-            provider.mockedResources[child1Url] = FileSystemResourceValues(isDirectory: true, fileSize: 50, fileAllocatedSize: 50)
-            provider.mockedResources[child2Url] = FileSystemResourceValues(isDirectory: false, fileSize: 50, fileAllocatedSize: 50)
-        }
-        
-        store.rootNode = root
-        await store.shallowScan(node: root) // populates index
-        
-        controller = NavigationController(state: state, store: store)
+        controller = NavigationController(state: state, store: store, listing: ListingController(state: ListingState(), store: store))
+        store.startScan(url: URL(fileURLWithPath: "/"))
+        await waitForScan(store)
+        controller.reset(to: "/")
     }
-    
-    func testNavigationHistory() {
-        guard let child1 = store.rootNode?.children?.first else { return XCTFail() }
-        
-        controller.setSelection(child1.id)
-        XCTAssertEqual(state.history.count, 0)
-        XCTAssertEqual(state.selection, child1.id)
-        
-        guard let child2 = store.rootNode?.children?.last else { return XCTFail() }
-        controller.setSelection(child2.id)
-        XCTAssertEqual(state.history.count, 1)
-        XCTAssertEqual(state.history.first, child1.id)
-        XCTAssertEqual(state.selection, child2.id)
-        
+
+    func testHistoryAndBack() {
+        controller.setSelection("/a")
+        XCTAssertEqual(state.history, ["/"])
+        controller.setSelection("/b")
+        XCTAssertEqual(state.history, ["/", "/a"])
+
         controller.goBack()
-        XCTAssertEqual(state.selection, child1.id)
-        XCTAssertEqual(state.history.count, 0)
+        XCTAssertEqual(state.selection, "/a")
+        XCTAssertEqual(state.history, ["/"])
     }
-    
-    func testNavigationGoUp() {
-        guard let child1 = store.rootNode?.children?.first else { return XCTFail() }
-        
-        controller.setSelection(child1.id)
+
+    // Going back must not swallow the history entry of the next navigation.
+    func testNavigationAfterGoBackIsRecorded() {
+        controller.setSelection("/a")
+        controller.goBack()
+        XCTAssertEqual(state.selection, "/")
+
+        controller.setSelection("/b")
+        XCTAssertEqual(state.history, ["/"])
+        controller.goBack()
+        XCTAssertEqual(state.selection, "/")
+        XCTAssertFalse(controller.canGoBack)
+    }
+
+    func testGoUpStopsAtRoot() {
+        controller.setSelection("/a/x")
         XCTAssertTrue(controller.canGoUp)
-        
         controller.goUp()
-        XCTAssertEqual(state.selection, store.rootNode?.id)
-        XCTAssertFalse(controller.canGoUp) // Root cannot go up
+        XCTAssertEqual(state.selection, "/a")
+        controller.goUp()
+        XCTAssertEqual(state.selection, "/")
+        XCTAssertFalse(controller.canGoUp)
+        controller.goUp()
+        XCTAssertEqual(state.selection, "/")
+    }
+
+    func testSelectionExpandsAncestorsAndLoadsListing() async {
+        controller.setSelection("/a/x")
+        XCTAssertEqual(state.expandedIds, ["/", "/a", "/a/x"])
+        await controller.listing.waitUntilIdle()
+        XCTAssertEqual(controller.listing.state.path, "/a/x")
+        XCTAssertEqual(controller.listing.state.items.map(\.id), ["file"])
+    }
+
+    func testRemovedLocationIsLeftAndForgotten() {
+        controller.setSelection("/a")
+        controller.setSelection("/a/x")
+        controller.setSelection("/b")
+        controller.setSelection("/a/x")
+
+        controller.locationRemoved("/a")
+
+        XCTAssertEqual(state.selection, "/")
+        XCTAssertEqual(state.history, ["/", "/b"])
+        XCTAssertFalse(state.expandedIds.contains("/a"))
+    }
+
+    func testReset() {
+        controller.setSelection("/a")
+        controller.reset(to: "/b")
+        XCTAssertEqual(state.selection, "/b")
+        XCTAssertTrue(state.history.isEmpty)
+        XCTAssertEqual(state.expandedIds, ["/", "/b"])
     }
 }

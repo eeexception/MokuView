@@ -1,35 +1,46 @@
 import SwiftUI
 import AppKit
 
+/// Wires states and controllers together once; views receive this bundle.
+@MainActor
+final class AppModel {
+    let store = FileStore()
+    let navigationState = NavigationState()
+    let listingState = ListingState()
+    let trashState = TrashState()
+    let pieChartState = PieChartState()
+    
+    let listing: ListingController
+    let navigation: NavigationController
+    let trash: TrashController
+    let pieChart: PieChartController
+    
+    init() {
+        listing = ListingController(state: listingState, store: store)
+        navigation = NavigationController(state: navigationState, store: store, listing: listing)
+        trash = TrashController(state: trashState, store: store, navigation: navigation)
+        pieChart = PieChartController(state: pieChartState, store: store)
+    }
+    
+    /// Scans `url` and shows its root.
+    func scan(_ url: URL) {
+        store.startScan(url: url)
+        navigation.reset(to: store.rootNode?.path)
+    }
+}
+
 @main
 struct MokuViewApp: App {
-    @State private var store = FileStore()
-    @State private var navigationState = NavigationState()
-    @State private var trashState = TrashState()
-    @State private var pieChartState = PieChartState()
+    @State private var model = AppModel()
     
-    @State private var navigationController: NavigationController?
-    @State private var trashController: TrashController?
-    @State private var pieChartController: PieChartController?
+    /// The app is also the host process of the unit tests; don't crawl the disk then.
+    private static let isRunningTests = ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
 
     var body: some Scene {
-        WindowGroup(id: "main") {
+        Window("Moku View", id: "main") {
             Group {
-                if let nc = navigationController, let tc = trashController, let pc = pieChartController, store.rootNode != nil {
-                    MainSplitView(
-                        store: store,
-                        navigationState: navigationState,
-                        trashState: trashState,
-                        navigationController: nc,
-                        trashController: tc,
-                        pieChartController: pc
-                    )
-                        .frame(minWidth: UIConstants.Window.minWidth, minHeight: UIConstants.Window.minHeight)
-                        .onAppear {
-                            if navigationState.selection == nil {
-                                nc.setSelection(store.rootNode?.id)
-                            }
-                        }
+                if model.store.rootNode != nil {
+                    MainSplitView(model: model)
                 } else {
                     VStack(spacing: UIConstants.General.xlSpacing) {
                         ProgressView()
@@ -37,16 +48,14 @@ struct MokuViewApp: App {
                         Text("Loading Macintosh HD...")
                             .foregroundColor(.secondary)
                     }
-                    .frame(width: UIConstants.Window.minWidth, height: UIConstants.Window.minHeight)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .onAppear {
-                        store.startScan(url: URL(fileURLWithPath: "/"))
-                        // Initialize Controllers after starting scan
-                        pieChartController = PieChartController(state: pieChartState, store: store)
-                        navigationController = NavigationController(state: navigationState, store: store)
-                        trashController = TrashController(state: trashState, store: store, navigationState: navigationState)
+                        guard !Self.isRunningTests else { return }
+                        model.scan(URL(fileURLWithPath: "/"))
                     }
                 }
             }
+            .frame(minWidth: UIConstants.Window.minWidth, minHeight: UIConstants.Window.minHeight)
         }
     }
 }

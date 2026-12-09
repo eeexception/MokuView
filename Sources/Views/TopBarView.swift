@@ -1,10 +1,12 @@
 import SwiftUI
 
 struct TopBarView: View {
-    let selectedNode: FileSystemNode?
+    let totals: Totals
+    var modificationDate: Date? = nil
     let pathString: String
     let canGoBack: Bool
     let canGoUp: Bool
+    var canRefresh: Bool = true
     let onBack: () -> Void
     let onUp: () -> Void
     let onPathSubmit: (String) -> Void
@@ -37,6 +39,7 @@ struct TopBarView: View {
                 Button(action: onRefresh) {
                     Image(systemName: "arrow.clockwise")
                 }
+                .disabled(!canRefresh)
                 .help("Refresh scan")
             }
             .buttonStyle(.plain)
@@ -50,16 +53,14 @@ struct TopBarView: View {
             )
             
             // Stats
-            if let node = selectedNode {
-                HStack(spacing: UIConstants.General.largeSpacing) {
-                    StatItem(icon: "internaldrive.fill", title: "Size", value: ByteCountFormatter.formattedSize(node.logicalSize))
-                    StatItem(icon: "server.rack", title: "Allocated", value: ByteCountFormatter.formattedSize(node.size))
-                    Text("Files: \(node.filesCount)").font(.subheadline).bold()
-                    Text("Folders: \(node.foldersCount)").font(.subheadline).bold()
-                    if let date = node.modificationDate {
-                        Text("Modified: \(Self.dateFormatter.string(from: date))")
-                            .font(.subheadline).bold()
-                    }
+            HStack(spacing: UIConstants.General.largeSpacing) {
+                StatItem(icon: "internaldrive.fill", title: "Size", value: ByteCountFormatter.formattedSize(totals.logicalSize))
+                StatItem(icon: "server.rack", title: "Allocated", value: ByteCountFormatter.formattedSize(totals.size))
+                Text("Files: \(totals.files)").font(.subheadline).bold()
+                Text("Folders: \(totals.folders)").font(.subheadline).bold()
+                if let date = modificationDate {
+                    Text("Modified: \(Self.dateFormatter.string(from: date))")
+                        .font(.subheadline).bold()
                 }
             }
         }

@@ -1,19 +1,21 @@
 import SwiftUI
 
 struct TreeNavigationView: View {
-    let rootNode: FileSystemNode
+    let rootNode: DirNode
+    /// `FileStore.treeRevision` — forces a refresh when the (non-observable) tree changes.
+    let revision: Int
     let store: FileStore
-    @Binding var selection: FileSystemNode.ID?
-    @Binding var expandedIds: Set<FileSystemNode.ID>
+    @Binding var selection: String?
+    @Binding var expandedIds: Set<String>
     let onVolumeSelect: (URL) -> Void
-    let onRequestTrash: ([FileSystemNode]) -> Void
+    let onRequestTrash: (DirNode) -> Void
     
     @State private var volumes: [VolumeInfo] = []
     
     var body: some View {
         List(selection: $selection) {
             Section("Current Scan") {
-                RecursiveTreeView(node: rootNode, parentSize: rootNode.size, store: store, selection: $selection, expandedIds: $expandedIds, onRequestTrash: onRequestTrash)
+                RecursiveTreeView(node: rootNode, parentSize: rootNode.totals.size, revision: revision, selection: $selection, expandedIds: $expandedIds, onRequestTrash: onRequestTrash)
             }
             
             Section("Connected Disks") {
@@ -70,74 +72,85 @@ struct VolumeRowView: View {
     }
 }
 
+/// The sidebar shows the summary tree: folders only, and only those big enough to matter.
 struct RecursiveTreeView: View {
-    let node: FileSystemNode
+    let node: DirNode
     let parentSize: Int64
-    let store: FileStore
-    @Binding var selection: FileSystemNode.ID?
-    @Binding var expandedIds: Set<FileSystemNode.ID>
-    let onRequestTrash: ([FileSystemNode]) -> Void
+    let revision: Int
+    @Binding var selection: String?
+    @Binding var expandedIds: Set<String>
+    let onRequestTrash: (DirNode) -> Void
     
     var body: some View {
+        let id = node.id
+        let children = node.children
         Group {
-            if node.isDirectory, let children = node.children, !children.isEmpty {
+            if !children.isEmpty {
                 DisclosureGroup(
                     isExpanded: Binding(
-                        get: { expandedIds.contains(node.id) },
+                        get: { expandedIds.contains(id) },
                         set: { isExpanded in
-                            if isExpanded { expandedIds.insert(node.id) }
-                            else { expandedIds.remove(node.id) }
+                            if isExpanded { expandedIds.insert(id) }
+                            else { expandedIds.remove(id) }
                         }
                     )
                 ) {
                     ForEach(children) { child in
-                        RecursiveTreeView(node: child, parentSize: node.size, store: store, selection: $selection, expandedIds: $expandedIds, onRequestTrash: onRequestTrash)
+                        RecursiveTreeView(node: child, parentSize: node.totals.size, revision: revision, selection: $selection, expandedIds: $expandedIds, onRequestTrash: onRequestTrash)
+                    }
+                    if node.prunedFolders > 0 {
+                        Text("+ \(node.prunedFolders) small folders")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                            .help("Folders too small to list here. Their size is included in the parent; open the parent to see them.")
                     }
                 } label: {
-                    TreeRowContent(node: node, parentSize: parentSize)
-                        .contentShape(Rectangle())
-                        .onTapGesture { selection = node.id }
-                        .contextMenu { contextMenuItems(for: node) }
+                    row(id: id)
                 }
-                .tag(node.id)
+                .tag(id)
             } else {
-                TreeRowContent(node: node, parentSize: parentSize)
-                    .contentShape(Rectangle())
-                    .onTapGesture { selection = node.id }
-                    .tag(node.id)
-                    .contextMenu { contextMenuItems(for: node) }
+                row(id: id)
+                    .tag(id)
             }
         }
     }
     
-    @ViewBuilder
-    private func contextMenuItems(for n: FileSystemNode) -> some View {
-        Button("Show in Finder") { Actions.showInFinder(node: n) }
-        Button("Copy file path") { Actions.copyPath(node: n) }
-        Divider()
-        Button("Move to Trash", role: .destructive) {
-            onRequestTrash([n])
-        }
+    private func row(id: String) -> some View {
+        TreeRowContent(name: node.name, size: node.totals.size, parentSize: parentSize)
+            .contentShape(Rectangle())
+            .onTapGesture { selection = id }
+            .contextMenu {
+                Button("Show in Finder") { Actions.showInFinder(path: id) }
+                Button("Copy folder path") { Actions.copyPaths([id]) }
+                // The scan root itself cannot be trashed.
+                if !node.isRoot {
+                    Divider()
+                    Button("Move to Trash", role: .destructive) {
+                        onRequestTrash(node)
+                    }
+                }
+            }
     }
 }
 
 struct TreeRowContent: View {
-    let node: FileSystemNode
+    let name: String
+    let size: Int64
     let parentSize: Int64
     
     var body: some View {
         HStack {
-            Image(systemName: node.isDirectory ? "folder.fill" : "doc.fill")
-                .foregroundColor(node.isDirectory ? .blue : .primary)
-            Text(node.name)
+            Image(systemName: "folder.fill")
+                .foregroundColor(.blue)
+            Text(name)
                 .lineLimit(1)
             Spacer()
-            Text(ByteCountFormatter.formattedSize(node.size))
+            Text(ByteCountFormatter.formattedSize(size))
                 .font(.caption)
                 .foregroundColor(.secondary)
             
             // Progress Bar representing percentage of parent
-            let percentage = parentSize > 0 ? (Double(node.size) / Double(parentSize)) : 0.0
+            let percentage = parentSize > 0 ? min(1.0, Double(size) / Double(parentSize)) : 0.0
             GeometryReader { geometry in
                 ZStack(alignment: .leading) {
                     Rectangle()

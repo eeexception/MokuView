@@ -10,6 +10,8 @@ struct FileSystemResourceValues: Sendable {
     var volumeName: String?
     var volumeTotalCapacity: Int?
     var volumeAvailableCapacity: Int?
+    /// `true` when the item is the root of a mounted volume (a mount point).
+    var isVolume: Bool?
 
     init(
         isDirectory: Bool? = nil,
@@ -20,7 +22,8 @@ struct FileSystemResourceValues: Sendable {
         contentModificationDate: Date? = nil,
         volumeName: String? = nil,
         volumeTotalCapacity: Int? = nil,
-        volumeAvailableCapacity: Int? = nil
+        volumeAvailableCapacity: Int? = nil,
+        isVolume: Bool? = nil
     ) {
         self.isDirectory = isDirectory
         self.isSymbolicLink = isSymbolicLink
@@ -31,6 +34,7 @@ struct FileSystemResourceValues: Sendable {
         self.volumeName = volumeName
         self.volumeTotalCapacity = volumeTotalCapacity
         self.volumeAvailableCapacity = volumeAvailableCapacity
+        self.isVolume = isVolume
     }
 }
 
@@ -40,6 +44,20 @@ protocol FileSystemProviderType: Sendable {
     func trashItem(at url: URL, resultingItemURL outResultingURL: AutoreleasingUnsafeMutablePointer<NSURL?>?) throws
     func mountedVolumeURLs(includingResourceValuesForKeys propertyKeys: [URLResourceKey]?, options: FileManager.VolumeEnumerationOptions) -> [URL]?
     func posixPermissions(for url: URL) -> UInt16
+    /// Calls `body` for every item directly inside `url`. Throws if the directory cannot be read.
+    /// Has a default implementation; providers may override it to avoid materialising the whole listing.
+    func enumerateDirectory(at url: URL, keys: [URLResourceKey], _ body: (URL, FileSystemResourceValues) -> Void) throws
+}
+
+extension FileSystemProviderType {
+    func enumerateDirectory(at url: URL, keys: [URLResourceKey], _ body: (URL, FileSystemResourceValues) -> Void) throws {
+        let keySet = Set(keys)
+        for item in try contentsOfDirectory(at: url, includingPropertiesForKeys: keys, options: []) {
+            if let values = try? resourceValues(for: item, keys: keySet) {
+                body(item, values)
+            }
+        }
+    }
 }
 
 struct LocalFileSystemProvider: FileSystemProviderType {
@@ -60,7 +78,8 @@ struct LocalFileSystemProvider: FileSystemProviderType {
             contentModificationDate: res.contentModificationDate,
             volumeName: res.volumeName,
             volumeTotalCapacity: res.volumeTotalCapacity,
-            volumeAvailableCapacity: res.volumeAvailableCapacity
+            volumeAvailableCapacity: res.volumeAvailableCapacity,
+            isVolume: res.isVolume
         )
     }
 
@@ -78,5 +97,49 @@ struct LocalFileSystemProvider: FileSystemProviderType {
             return UInt16(st.st_mode & 0o7777)
         }
         return 0
+    }
+
+    /// Streams the directory in small batches, so even a folder with a million
+    /// entries never holds more than a few hundred URL objects in memory.
+    func enumerateDirectory(at url: URL, keys: [URLResourceKey], _ body: (URL, FileSystemResourceValues) -> Void) throws {
+        var failure: Error?
+        guard let enumerator = FileManager.default.enumerator(
+            at: url,
+            includingPropertiesForKeys: keys,
+            options: [.skipsSubdirectoryDescendants],
+            errorHandler: { _, error in
+                failure = error
+                return false
+            }
+        ) else {
+            throw CocoaError(.fileReadUnknown)
+        }
+
+        let keySet = Set(keys)
+        var count = 0
+        var finished = false
+        while !finished {
+            autoreleasepool {
+                for _ in 0..<256 {
+                    guard let item = enumerator.nextObject() as? URL else {
+                        finished = true
+                        return
+                    }
+                    count += 1
+                    if let values = try? resourceValues(for: item, keys: keySet) {
+                        body(item, values)
+                    }
+                }
+            }
+        }
+        if let failure { throw failure }
+
+        // An unreadable directory can look exactly like an empty one to the enumerator: make sure.
+        if count == 0 {
+            guard let dir = opendir(url.path) else {
+                throw CocoaError(.fileReadNoPermission)
+            }
+            closedir(dir)
+        }
     }
 }
